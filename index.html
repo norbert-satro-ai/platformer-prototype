@@ -74,6 +74,21 @@
       .primary:hover{filter:brightness(1.08)}
       .primary:active{transform:translateY(1px)}
       .keys-hint{margin-top:14px;font-size:13px;color:#8fa6bf}
+      .username-row{display:flex;flex-direction:column;gap:6px;margin:0 auto 14px;max-width:320px;text-align:left}
+      .username-row label{font-size:13px;font-weight:700;color:#c7d5e8}
+      .username-row input{font:inherit;font-size:16px;padding:10px 12px;border-radius:10px;
+        border:1.5px solid #3a5170;background:#0d1828;color:#eef4fc;outline:none}
+      .username-row input:focus{border-color:#ffd166;box-shadow:0 0 0 3px rgba(255,209,102,.25)}
+      .save-status{min-height:20px;margin:-4px 0 10px;font-size:13.5px;color:#ffd166}
+      .leaderboard{margin-top:16px;background:var(--surface);border:1.5px solid var(--line);border-radius:16px;padding:18px 22px}
+      .leaderboard h2{margin:0 0 4px;font-size:20px;font-weight:900}
+      .leaderboard .sub{margin:0 0 12px;color:var(--muted);font-size:14.5px}
+      .leaderboard ol{margin:0;padding:0;list-style:none;counter-reset:rank}
+      .leaderboard li{display:flex;gap:12px;align-items:baseline;padding:8px 0;border-top:1px solid var(--line);font-size:15px}
+      .leaderboard li:first-child{border-top:0}
+      .leaderboard .rank{font-family:"IBM Plex Mono",ui-monospace,monospace;font-weight:700;color:var(--accent);min-width:28px}
+      .leaderboard .name{font-weight:700;overflow-wrap:anywhere}
+      .leaderboard .meta{margin-left:auto;color:var(--muted);font-family:"IBM Plex Mono",ui-monospace,monospace;font-size:13.5px;white-space:nowrap}
       @media (max-width:640px){
         .overlay{padding:8px}
         .panel{padding:12px 16px;max-height:100%;overflow-y:auto;border-radius:13px}
@@ -176,6 +191,12 @@
               <h2 id="ovTitle">Poziom 1: Zielone wzgórza</h2>
               <p id="ovText">Zbierz jak najwięcej monet, omijaj kolce i ślimaki — albo skacz im na głowy — i dotrzyj do flagi na końcu poziomu.</p>
               <p class="big-stats" id="ovStats" hidden></p>
+              <div class="username-row">
+                <label for="usernameInput">Nazwa użytkownika</label>
+                <input id="usernameInput" type="text" maxlength="24" autocomplete="username"
+                  placeholder="np. Norbert" aria-describedby="saveStatus" />
+              </div>
+              <p class="save-status" id="saveStatus" role="status" aria-live="polite"></p>
               <button class="primary" id="ovBtn">Graj</button>
               <div class="keys-hint"><kbd>←</kbd> <kbd>→</kbd> ruch &nbsp;·&nbsp; <kbd>Spacja</kbd> skok ×2 &nbsp;·&nbsp; <kbd>P</kbd> pauza</div>
             </div>
@@ -189,6 +210,13 @@
           </div>
           <button class="tbtn jump" id="tJump" aria-label="Skok">SKOK</button>
         </div>
+      </section>
+
+      <section class="leaderboard" aria-label="Najlepsze czasy">
+        <h2>Najlepsze czasy</h2>
+        <p class="sub" id="leaderboardSubtitle">Poziom 1 — najszybsze ukończenia zapisane w bazie danych.</p>
+        <ol id="leaderboardList"></ol>
+        <p class="sub" id="leaderboardStatus">Ładowanie wyników…</p>
       </section>
 
       <section class="howto" aria-label="Jak grać">
@@ -319,12 +347,14 @@
         respawn = src.spawn.slice();
         checkpointOn = false;
         hearts = 3; score = 0; coinsGot = 0; elapsed = 0; particles = []; shake = 0;
+        completionTimeSaved = false;
         resetPlayer(respawn[0], respawn[1]);
         cam.x = clamp(player.x - W/2, 0, level.worldW - W);
         document.getElementById("hudLevel").textContent = src.name.split(":")[0];
         document.getElementById("lvl1").setAttribute("aria-pressed", idx === 0 ? "true" : "false");
         document.getElementById("lvl2").setAttribute("aria-pressed", idx === 1 ? "true" : "false");
         updateHud();
+        loadLeaderboard();
       }
       function resetPlayer(x, y){
         player = {x:x, y:y, w:34, h:44, vx:0, vy:0, face:1, grounded:false, coyote:0,
@@ -371,7 +401,12 @@
           ovTitle = document.getElementById("ovTitle"),
           ovText = document.getElementById("ovText"),
           ovStats = document.getElementById("ovStats"),
-          ovBtn = document.getElementById("ovBtn");
+          ovBtn = document.getElementById("ovBtn"),
+          usernameInput = document.getElementById("usernameInput"),
+          saveStatus = document.getElementById("saveStatus"),
+          leaderboardList = document.getElementById("leaderboardList"),
+          leaderboardStatus = document.getElementById("leaderboardStatus"),
+          leaderboardSubtitle = document.getElementById("leaderboardSubtitle");
       function fmtTime(s){ var m = Math.floor(s/60), r = Math.floor(s%60); return m + ":" + (r < 10 ? "0" : "") + r; }
       function updateHud(){
         var h = "";
@@ -381,6 +416,112 @@
         hudScore.textContent = score + " pkt";
         hudTime.textContent = fmtTime(elapsed);
       }
+      /* ---------------- completion times (Supabase) ---------------- */
+      // The publishable key is safe to expose in browser code. Row level
+      // security in the database allows public reads and appends only.
+      var SUPABASE_URL = "https://aonlxbpzugpmrvmpwjzu.supabase.co";
+      var SUPABASE_PUBLISHABLE_KEY = "sb_publishable_pOr6L8AZFYbTjGPD2tyLvQ_i5EsmNIP";
+      var completionTimeSaved = false;
+
+      try {
+        usernameInput.value = window.localStorage.getItem("platformerUsername") || "";
+      } catch (e) { /* storage unavailable; username lasts for this session */ }
+
+      function getUsername(){
+        return usernameInput.value.trim().slice(0, 24);
+      }
+      function rememberUsername(){
+        var username = getUsername();
+        if (!username) return "";
+        usernameInput.value = username;
+        try { window.localStorage.setItem("platformerUsername", username); } catch (e) {}
+        return username;
+      }
+      function formatCompletionTime(milliseconds){
+        var totalSeconds = milliseconds / 1000;
+        var minutes = Math.floor(totalSeconds / 60);
+        var seconds = totalSeconds - minutes * 60;
+        return minutes + ":" + (seconds < 10 ? "0" : "") + seconds.toFixed(2);
+      }
+      function supabaseHeaders(){
+        return {
+          "apikey": SUPABASE_PUBLISHABLE_KEY,
+          "Authorization": "Bearer " + SUPABASE_PUBLISHABLE_KEY,
+          "Content-Type": "application/json"
+        };
+      }
+      function loadLeaderboard(){
+        var levelNumber = levelIdx + 1;
+        leaderboardSubtitle.textContent =
+          "Poziom " + levelNumber + " — najszybsze ukończenia zapisane w bazie danych.";
+        leaderboardStatus.textContent = "Ładowanie wyników…";
+        var query = "?select=username,completion_time_ms,coins_collected" +
+          "&level=eq." + levelNumber +
+          "&order=completion_time_ms.asc,created_at.asc&limit=10";
+        return fetch(SUPABASE_URL + "/rest/v1/completion_times" + query, {
+          headers: supabaseHeaders()
+        }).then(function(response){
+          if (!response.ok) throw new Error("Leaderboard request failed: " + response.status);
+          return response.json();
+        }).then(function(rows){
+          leaderboardList.textContent = "";
+          rows.forEach(function(row, index){
+            var item = document.createElement("li");
+            var rank = document.createElement("span");
+            var name = document.createElement("span");
+            var meta = document.createElement("span");
+            rank.className = "rank";
+            name.className = "name";
+            meta.className = "meta";
+            rank.textContent = (index + 1) + ".";
+            name.textContent = row.username;
+            meta.textContent = formatCompletionTime(row.completion_time_ms) +
+              " · " + row.coins_collected + " monet";
+            item.appendChild(rank);
+            item.appendChild(name);
+            item.appendChild(meta);
+            leaderboardList.appendChild(item);
+          });
+          leaderboardStatus.textContent = rows.length
+            ? ""
+            : "Brak zapisanych czasów dla tego poziomu. Bądź pierwszy!";
+        }).catch(function(){
+          leaderboardList.textContent = "";
+          leaderboardStatus.textContent =
+            "Nie udało się pobrać wyników. Gra działa dalej, a ranking wróci po odzyskaniu połączenia z bazą.";
+        });
+      }
+      function saveCompletionTime(){
+        if (completionTimeSaved) return;
+        var username = rememberUsername();
+        if (!username) {
+          saveStatus.textContent = "Wpisz nazwę użytkownika, aby zapisać czas.";
+          return;
+        }
+        completionTimeSaved = true;
+        saveStatus.textContent = "Zapisywanie czasu…";
+        fetch(SUPABASE_URL + "/rest/v1/completion_times", {
+          method: "POST",
+          headers: Object.assign({}, supabaseHeaders(), {
+            "Prefer": "return=minimal"
+          }),
+          body: JSON.stringify({
+            username: username,
+            level: levelIdx + 1,
+            completion_time_ms: Math.max(1000, Math.round(elapsed * 1000)),
+            coins_collected: coinsGot
+          })
+        }).then(function(response){
+          if (!response.ok) throw new Error("Save request failed: " + response.status);
+          saveStatus.textContent = "Czas zapisany dla użytkownika " + username + ".";
+          return loadLeaderboard();
+        }).catch(function(){
+          completionTimeSaved = false;
+          saveStatus.textContent =
+            "Nie udało się zapisać czasu. Sprawdź połączenie i spróbuj ukończyć poziom jeszcze raz.";
+        });
+      }
+
       function showOverlay(title, text, btn, stats){
         ovTitle.textContent = title;
         ovText.textContent = text;
@@ -390,6 +531,12 @@
       }
       function hideOverlay(){ overlay.hidden = true; }
       function startGame(){
+        if (!rememberUsername()) {
+          saveStatus.textContent = "Wpisz nazwę użytkownika, aby zapisać czas przejścia.";
+          usernameInput.focus();
+          return;
+        }
+        saveStatus.textContent = "";
         hideOverlay();
         state = "playing";
         canvas.focus({preventScroll:true});
@@ -426,7 +573,13 @@
 
       /* ---------------- input ---------------- */
       function pressJump(){ jumpBuffer = 0.12; }
+      usernameInput.addEventListener("change", rememberUsername);
+      usernameInput.addEventListener("keydown", function(e){
+        if (e.code === "Enter") ovBtn.click();
+        e.stopPropagation();
+      });
       window.addEventListener("keydown", function(e){
+        if (e.target === usernameInput) return;
         var c = e.code;
         if (["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Space"].indexOf(c) >= 0) e.preventDefault();
         if (e.repeat) return;
@@ -517,6 +670,7 @@
           showOverlay("Poziom ukończony!", "Flaga zdobyta. Drugi poziom jest dłuższy, szybszy i ma więcej ruchomych platform.", "Następny poziom", stats);
         else
           showOverlay("Brawo — gra ukończona!", "Oba poziomy za Tobą. Możesz zagrać jeszcze raz i poprawić wynik albo zebrać wszystkie monety.", "Zagraj jeszcze raz", stats);
+        saveCompletionTime();
       }
 
       function step(dt){
